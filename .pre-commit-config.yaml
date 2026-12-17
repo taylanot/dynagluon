@@ -20,7 +20,7 @@ repos:
       - id: ty
         name: ty (type check)
         entry: ty check
-        args: ["--ignore", "unresolved-import", "--exclude", "tests"]
+        args: ["--ignore", "import-not-found", "--exclude", "tests"]
         language: system
         types: [python]
         exclude: ^tests/

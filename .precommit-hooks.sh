@@ -31,6 +31,6 @@ if ! podman image exists "${FULL_IMAGE}" 2>/dev/null; then
 fi
 
 log "Running hooks..."
-podman run --rm --tty \
+podman run --rm --tty --dns 1.1.1.1 \
     --volume "${REPO_ROOT}:/workspace:z" --workdir /workspace \
     "${FULL_IMAGE}" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
