@@ -1,7 +1,7 @@
 [project]
 dependencies = ["autogluon-tabular[all]>=1.6.3,<2", "dynaconf>=3.3.5,<4"]
 name = "dynagluon"
-requires-python = ">=3.9, <3.12"
+requires-python = ">=3.10, <3.13"
 version = "0.1.0"
 
 [project.scripts]
@@ -35,7 +35,7 @@ pandas = "*"
 test = "pytest tests/ --cov=src/dynagluon --cov-report=term-missing"
 
 [tool.pixi.feature.lint.dependencies]
-python = ">=3.9, <3.12"
+python = ">=3.10, <3.13"
 ruff = "*"
 
 [tool.pixi.feature.lint.pypi-dependencies]
