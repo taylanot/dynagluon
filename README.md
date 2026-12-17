@@ -1,7 +1,7 @@
 # DynaGluon
 
 > [!WARNING]
-> This project is currently in active development. Features and APIs are subject to change without notice.
+> This project is currently in active development. Features, APIs, and documents are subject to change without notice.
 
 DynaGluon is an AutoML engine and command-line interface (CLI) built on top of [AutoGluon Tabular](https://auto.gluon.ai/) and [Dynaconf](https://www.dynaconf.com/). It simplifies the process of training, extending, refitting, and predicting with AutoGluon models through simple YAML configuration files.
 
@@ -75,4 +75,20 @@ pixi run test
 pixi run lint       # Run ruff check
 pixi run format     # Run ruff format
 pixi run typecheck  # Run type checking
+```
+
+## Documentation
+
+Documentation is built with [Zensical](https://zensical.org/) and `mkdocstrings`, configured in `zensical.toml` with source pages in `docs/` (`docs/index.md` automatically includes this `README.md`).
+
+**Preview or build locally with Pixi:**
+```bash
+pixi run docs-serve  # Live local preview at http://localhost:8000
+pixi run docs-build  # Build static site into ./site
+```
+
+**Or run via container (without local Pixi):**
+```bash
+podman run --rm -it -p 8000:8000 -v "$(pwd):/dynagluon" -w /dynagluon \
+  ghcr.io/prefix-dev/pixi:latest pixi run docs-serve -a 0.0.0.0:8000
 ```
