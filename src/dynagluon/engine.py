@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime  # ty: ignore[missing-module-member]
 import json
 import logging
 from pathlib import Path
