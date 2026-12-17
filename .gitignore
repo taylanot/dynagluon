@@ -45,6 +45,9 @@ htmlcov/
 # Jupyter Notebooks
 .ipynb_checkpoints/
 
+# Documentation builds
+site/
+
 # IDEs & Operating Systems
 .vscode/
 .idea/

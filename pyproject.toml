@@ -22,6 +22,7 @@ dynagluon = { path = ".", editable = true }
 [tool.pixi.environments]
 test = { features = ["test"] }
 lint = { features = ["lint"], no-default-feature = true }
+docs = { features = ["docs"], no-default-feature = true }
 
 [tool.pixi.feature.test.dependencies]
 pytest = "*"
@@ -45,5 +46,16 @@ ty = "*"
 lint = "ruff check"
 format = "ruff format"
 typecheck = "ty check"
+
+[tool.pixi.feature.docs.dependencies]
+python = ">=3.10, <3.13"
+
+[tool.pixi.feature.docs.pypi-dependencies]
+zensical = "*"
+mkdocstrings-python = "*"
+
+[tool.pixi.feature.docs.tasks]
+docs-serve = "zensical serve"
+docs-build = "zensical build"
 
 [tool.pixi.tasks]
