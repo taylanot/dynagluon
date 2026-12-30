@@ -1,5 +1,9 @@
 [project]
-dependencies = ["autogluon-tabular[all]>=1.6.3,<2", "dynaconf>=3.3.5,<4"]
+dependencies = [
+    "autogluon-tabular[all]>=1.6.3,<2",
+    "dynaconf>=3.3.5,<4",
+    "sqlalchemy>=2.0,<3",
+]
 name = "dynagluon"
 requires-python = ">=3.10, <3.13"
 version = "0.1.0"
