@@ -27,10 +27,10 @@ fi
 
 if ! podman image exists "${FULL_IMAGE}" 2>/dev/null; then
     log "Building '${FULL_IMAGE}'..."
-    podman build --tag "${FULL_IMAGE}" --file "${DOCKERFILE}" "${REPO_ROOT}"
+    podman build --dns=1.1.1.1 --tag "${FULL_IMAGE}" --file "${DOCKERFILE}" "${REPO_ROOT}"
 fi
 
 log "Running hooks..."
-podman run --rm --tty --dns 1.1.1.1 \
+podman run --rm --tty --dns=1.1.1.1 \
     --volume "${REPO_ROOT}:/workspace:z" --workdir /workspace \
     "${FULL_IMAGE}" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
