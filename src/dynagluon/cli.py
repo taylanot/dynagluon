@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- Refit subcommand (refit_full) ---
     refit_cmd = subparsers.add_parser(
         'refit',
-        help='Refit trained models on 100% of data for deployment',
+        help='Refit trained models on 100%% of data for deployment',
     )
     refit_cmd.add_argument(
         '--model-path',
@@ -164,6 +164,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path('predictions.csv'),
         type=Path,
         help='Output path for predictions CSV',
+    )
+    predict_cmd.add_argument(
+        '--database',
+        '--db',
+        dest='database',
+        default=None,
+        help=(
+            'Optional database name, SQLite file path, or SQLAlchemy URL '
+            'to persist predictions and inputs (creates a new table per run)'
+        ),
+    )
+    predict_cmd.add_argument(
+        '--table-prefix',
+        default=None,
+        help=(
+            'Optional table name prefix for the per-run predictions table '
+            '(default: predictions)'
+        ),
+    )
+    predict_cmd.add_argument(
+        '--no-output',
+        action='store_true',
+        help='Skip writing predictions to an output file (useful with --database)',
     )
 
     return parser
@@ -301,7 +324,13 @@ def _run_predict(args: argparse.Namespace) -> int:
     engine = TabDynaGluonEngine.load(
         str(args.model_path), config_dict=config.to_dict()
     )
-    engine.predict(test_data_path=str(args.data), output_path=str(args.output))
+    output_path = None if args.no_output else str(args.output)
+    engine.predict(
+        test_data_path=str(args.data),
+        output_path=output_path,
+        database=args.database,
+        predictions_table_prefix=args.table_prefix,
+    )
     return 0
 
 

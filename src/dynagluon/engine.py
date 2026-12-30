@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import UTC, datetime  # ty: ignore[missing-module-member]
 import json
 import logging
@@ -8,9 +9,43 @@ import time
 from autogluon.tabular import TabularPredictor
 import pandas as pd
 
+from dynagluon.db import (
+    DatabaseStore,
+    DeploymentSpec,
+    PredictionBatch,
+    SQLAlchemyLogHandler,
+    generate_predictions_table_name,
+    resolve_database_url,
+)
 from dynagluon.utils import resolve_config, setup_logger
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _MonitoringSession:
+    store: DatabaseStore
+    deployment_id: str
+    run_id: str
+    table_name: str
+    log_handler: SQLAlchemyLogHandler
+    pkg_logger: logging.Logger
+    start_time: float
+
+    def finish_failed(self, exc: Exception) -> None:
+        duration = time.perf_counter() - self.start_time
+        self.store.finish_run(
+            self.run_id,
+            row_count=0,
+            duration_seconds=duration,
+            status='failed',
+            error_message=str(exc),
+        )
+
+    def close(self) -> None:
+        self.pkg_logger.removeHandler(self.log_handler)
+        self.log_handler.close()
+        self.store.close()
 
 
 class TabDynaGluonEngine:
@@ -34,6 +69,7 @@ class TabDynaGluonEngine:
         self.predictor: TabularPredictor | None = None
         self.save_path = str(self.config.get('save_path', 'AutogluonModels/'))
         self.target_column = self.config.get('target_column')
+        self.last_predictions_table: str | None = None
 
     @staticmethod
     def _load_data(path: str) -> pd.DataFrame:
@@ -592,20 +628,224 @@ class TabDynaGluonEngine:
         engine.predictor = TabularPredictor.load(path)
         return engine
 
+    def _extract_feature_columns(
+        self, df: pd.DataFrame, target_column: str
+    ) -> tuple[str, ...]:
+        """Determine the ordered input feature columns for prediction persistence."""
+        if self.predictor is not None:
+            meta_in = getattr(self.predictor, 'feature_metadata_in', None)
+            if meta_in is not None and hasattr(meta_in, 'get_features'):
+                try:
+                    model_features = [
+                        str(col)
+                        for col in meta_in.get_features()
+                        if str(col) in df.columns
+                    ]
+                    if model_features:
+                        return tuple(model_features)
+                except (AttributeError, TypeError, ValueError) as e:
+                    logger.debug(
+                        'Could not read feature_metadata_in features: %s', e
+                    )
+        return tuple(
+            str(col) for col in df.columns if str(col) != target_column
+        )
+
+    def _load_run_summary_if_exists(self) -> dict[str, object] | None:
+        """Load run_summary.json from save_path if available."""
+        summary_path = Path(self.save_path) / 'run_summary.json'
+        if not summary_path.is_file():
+            return None
+        try:
+            data = json.loads(summary_path.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError) as e:
+            logger.debug('Could not read %s: %s', summary_path, e)
+            return None
+
+    def _predict_probabilities(
+        self,
+        data: pd.DataFrame,
+        model_to_use: str | None,
+        problem_type: str,
+    ) -> pd.DataFrame | None:
+        """Compute class probabilities for classification models if supported."""
+        if self.predictor is None or problem_type not in {
+            'binary',
+            'multiclass',
+        }:
+            return None
+        if not hasattr(self.predictor, 'predict_proba'):
+            return None
+        try:
+            proba = self.predictor.predict_proba(data, model=model_to_use)
+            if isinstance(proba, pd.DataFrame):
+                return proba
+        except (AttributeError, TypeError, ValueError, RuntimeError) as e:
+            logger.debug('Could not compute prediction probabilities: %s', e)
+        return None
+
+    def _resolve_predict_model(self) -> tuple[str | None, str]:
+        model_config = self.config.get('model', None)
+        if model_config and str(model_config).strip().lower() != 'best':
+            model_to_use = str(model_config).strip()
+            return model_to_use, model_to_use
+        resolved_name = str(getattr(self.predictor, 'model_best', 'best'))
+        return None, resolved_name
+
+    def _start_monitoring_session(
+        self,
+        db_target: str,
+        table_prefix: str,
+        test_data_path: str,
+        resolved_model_name: str,
+        feature_columns: tuple[str, ...],
+        start_time: float,
+    ) -> _MonitoringSession:
+        if self.predictor is None:
+            raise RuntimeError('Model not trained or loaded. Cannot predict.')
+
+        db_url = resolve_database_url(db_target)
+        store = DatabaseStore(db_url)
+        try:
+            store.init_schema()
+            table_name = generate_predictions_table_name(prefix=table_prefix)
+            dep_id_cfg = self.config.get('deployment_id')
+            dep_name_cfg = self.config.get('deployment_name')
+            spec = DeploymentSpec(
+                model_path=str(self.save_path),
+                model_name=resolved_model_name,
+                target_column=str(self.predictor.label),
+                problem_type=str(
+                    getattr(self.predictor, 'problem_type', 'unknown')
+                ),
+                feature_columns=feature_columns,
+                predictions_table=table_name,
+                deployment_id=str(dep_id_cfg) if dep_id_cfg else None,
+                name=str(dep_name_cfg) if dep_name_cfg else None,
+                config=self.config,
+                run_summary=self._load_run_summary_if_exists(),
+            )
+            deployment_id = store.register_deployment(spec)
+            run_id = store.start_run(
+                deployment_id,
+                input_source=str(test_data_path),
+                predictions_table=table_name,
+            )
+            pkg_logger = logging.getLogger('dynagluon')
+            log_handler = SQLAlchemyLogHandler(
+                store, deployment_id=deployment_id, run_id=run_id
+            )
+            pkg_logger.addHandler(log_handler)
+            logger.info(
+                'Monitoring enabled: database=%s, table=%s, run_id=%s',
+                db_url,
+                table_name,
+                run_id,
+            )
+        except Exception:
+            store.close()
+            raise
+        else:
+            return _MonitoringSession(
+                store=store,
+                deployment_id=deployment_id,
+                run_id=run_id,
+                table_name=table_name,
+                log_handler=log_handler,
+                pkg_logger=pkg_logger,
+                start_time=start_time,
+            )
+
+    def _persist_predictions(
+        self,
+        session: _MonitoringSession,
+        ag_test_data: pd.DataFrame,
+        feature_columns: tuple[str, ...],
+        predictions_pd: pd.Series,
+        model_to_use: str | None,
+    ) -> None:
+        if self.predictor is None:
+            raise RuntimeError('Model not trained or loaded. Cannot predict.')
+
+        target_column = str(self.predictor.label)
+        problem_type = str(getattr(self.predictor, 'problem_type', 'unknown'))
+        probabilities = self._predict_probabilities(
+            ag_test_data, model_to_use, problem_type
+        )
+        has_actual = target_column in ag_test_data.columns
+        row_count = session.store.write_predictions(
+            PredictionBatch(
+                table_name=session.table_name,
+                deployment_id=session.deployment_id,
+                run_id=session.run_id,
+                feature_df=ag_test_data,
+                feature_columns=feature_columns,
+                predictions=predictions_pd,
+                prediction_col=f'predicted_{target_column}',
+                probabilities=probabilities,
+                actual_values=(
+                    ag_test_data[target_column] if has_actual else None
+                ),
+                actual_col=f'actual_{target_column}' if has_actual else None,
+            )
+        )
+        duration = time.perf_counter() - session.start_time
+        session.store.finish_run(
+            session.run_id,
+            row_count=row_count,
+            duration_seconds=duration,
+            status='succeeded',
+        )
+        self.last_predictions_table = session.table_name
+        logger.info(
+            'Persisted %d predictions to table %s.',
+            row_count,
+            session.table_name,
+        )
+
+    def _write_prediction_output(
+        self, ag_test_data: pd.DataFrame, output_path: str | None
+    ) -> None:
+        should_write_file = bool(output_path) and bool(
+            self.config.get('write_output', True)
+        )
+        if should_write_file and output_path is not None:
+            self._save_data(ag_test_data, output_path)
+            logger.info('Predictions successfully saved to %s', output_path)
+        else:
+            logger.info('Skipping output file write.')
+
     def predict(
-        self, test_data_path: str, output_path: str = 'predictions.csv'
+        self,
+        test_data_path: str,
+        output_path: str | None = 'predictions.csv',
+        *,
+        database: str | None = None,
+        predictions_table_prefix: str | None = None,
     ) -> pd.DataFrame:
         """
         Run inference using the trained Predictor.
 
-        Returns and saves the predictions.
+        Returns and saves the predictions, and optionally persists each
+        prediction run (inputs + predictions + optional actual label) into a
+        new table in a monitoring database.
 
         Parameters
         ----------
         test_data_path : str
             Path to the test data CSV/Parquet/JSON.
-        output_path : str, default 'predictions.csv'
-            Path where the predictions will be saved.
+        output_path : str or None, default 'predictions.csv'
+            Path where the predictions will be saved. Pass ``None`` (or set
+            ``write_output: false`` in config) to skip writing an output file.
+        database : str, optional
+            Database name, SQLite file path, or SQLAlchemy URL. If omitted,
+            falls back to ``database`` or ``database_url`` in engine config.
+            Each prediction run creates a new timestamped table in this database.
+        predictions_table_prefix : str, optional
+            Prefix for the newly created predictions table (default
+            ``'predictions'``). Falls back to ``predictions_table_prefix`` or
+            ``predictions_table`` in engine config.
 
         Returns
         -------
@@ -620,37 +860,78 @@ class TabDynaGluonEngine:
         if self.predictor is None:
             raise RuntimeError('Model not trained or loaded. Cannot predict.')
 
-        logger.info(
-            'Loading test data from %s for inference...', test_data_path
+        self.last_predictions_table = None
+
+        db_target = (
+            database
+            or self.config.get('database')
+            or self.config.get('database_url')
         )
+        table_prefix = str(
+            predictions_table_prefix
+            or self.config.get('predictions_table_prefix')
+            or self.config.get('predictions_table')
+            or 'predictions'
+        )
+        model_to_use, resolved_model_name = self._resolve_predict_model()
+        target_column = str(self.predictor.label)
+        pred_column_name = f'predicted_{target_column}'
 
-        # 1. Read Test Data with Pandas
-        ag_test_data = self._load_data(test_data_path)
+        session: _MonitoringSession | None = None
+        start_time = time.perf_counter()
 
-        # 2. Extract specific model name if provided in config
-        model_config = self.config.get('model', None)
-        if model_config and str(model_config).strip().lower() != 'best':
-            model_to_use = str(model_config).strip()
-            logger.info('Using specific model from config: %s', model_to_use)
-        else:
-            model_to_use = None
-            best_model_name = getattr(self.predictor, 'model_best', 'best')
+        try:
             logger.info(
-                'Using default best model for predictions: %s', best_model_name
+                'Loading test data from %s for inference...', test_data_path
+            )
+            ag_test_data = self._load_data(test_data_path)
+            feature_columns = self._extract_feature_columns(
+                ag_test_data, target_column
             )
 
-        # 3. Predict (Returns a Pandas Series or DataFrame)
-        logger.info('Running predictions...')
-        predictions_pd = self.predictor.predict(
-            ag_test_data, model=model_to_use
-        )
+            if db_target:
+                session = self._start_monitoring_session(
+                    db_target=str(db_target),
+                    table_prefix=table_prefix,
+                    test_data_path=test_data_path,
+                    resolved_model_name=resolved_model_name,
+                    feature_columns=feature_columns,
+                    start_time=start_time,
+                )
 
-        # 3. Attach the predictions as a new column to the input data
-        pred_column_name = f'predicted_{self.predictor.label}'
-        ag_test_data[pred_column_name] = predictions_pd
+            if model_to_use:
+                logger.info(
+                    'Using specific model from config: %s', model_to_use
+                )
+            else:
+                logger.info(
+                    'Using default best model for predictions: %s',
+                    resolved_model_name,
+                )
 
-        # 4. Save output
-        self._save_data(ag_test_data, output_path)
-        logger.info('Predictions successfully saved to %s', output_path)
+            logger.info('Running predictions...')
+            predictions_pd = self.predictor.predict(
+                ag_test_data, model=model_to_use
+            )
 
-        return ag_test_data
+            if session is not None:
+                self._persist_predictions(
+                    session=session,
+                    ag_test_data=ag_test_data,
+                    feature_columns=feature_columns,
+                    predictions_pd=predictions_pd,
+                    model_to_use=model_to_use,
+                )
+
+            ag_test_data[pred_column_name] = predictions_pd
+            self._write_prediction_output(ag_test_data, output_path)
+
+        except Exception as exc:
+            if session is not None:
+                session.finish_failed(exc)
+            raise
+        else:
+            return ag_test_data
+        finally:
+            if session is not None:
+                session.close()
