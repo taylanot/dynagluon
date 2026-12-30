@@ -1,0 +1,8 @@
+.pixi
+.git
+.cache
+.pytest_cache
+.ruff_cache
+AutogluonModels
+docs
+tests
